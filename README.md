@@ -11,16 +11,6 @@ A hotel needs to manage different room types, let guests book rooms with optiona
 
 Both use the same classes (`HotelManager`, `Booking`, the factories, decorators, strategies and observers). Only the user interface is different, which also shows that the design is independent of the screen.
 
-## How to build and run
-**In VS Code on Windows:** open `gui_main.cpp` (or `main.cpp`), press **F5**, and choose *C++ (Windows)* then *cl.exe build and debug active file*.
-
-**From a Developer Command Prompt for Visual Studio:**
-```
-cl /EHsc gui_main.cpp      (GUI)   -> gui_main.exe
-cl /EHsc main.cpp          (console) -> main.exe
-```
-**Console version with g++:** `g++ -std=c++14 main.cpp -o hotel`
-
 ## Rooms and prices
 | Room type | Price per night | Guests |
 |---|---|---|
