@@ -87,6 +87,19 @@ static void readStay(Date& checkIn, Date& checkOut) {
     }
 }
 
+static std::string readPhone(const std::string& prompt) {
+    while (true) {
+        std::string phone = HotelManager::normalizePhone(readLine(prompt));
+        if (HotelManager::isValidPhone(phone)) return phone;
+        std::cout << "  Enter an 11-digit mobile number, for example 01012345678.\n";
+    }
+}
+
+static void findBookings(HotelManager& hotel) {
+    std::string query = readLine("\nName or mobile number: ");
+    hotel.printBookings(hotel.search(query));
+}
+
 static void checkAvailability(HotelManager& hotel) {
     Date checkIn, checkOut;
     std::cout << "\n";
@@ -96,6 +109,13 @@ static void checkAvailability(HotelManager& hotel) {
 
 static void makeBooking(HotelManager& hotel) {
     std::string guest = readLine("\nGuest name: ");
+    std::string phone = readPhone("Mobile number: ");
+    std::vector<const Booking*> history = hotel.bookingsForPhone(phone);
+    if (history.empty())
+        std::cout << "New customer: no previous bookings with this number.\n";
+    else
+        std::cout << "Returning customer (" << history.back()->getGuest() << ", " << history.size()
+                  << " previous booking(s)): 15% loyalty discount will be applied.\n";
     Date checkIn, checkOut;
     readStay(checkIn, checkOut);
 
@@ -124,10 +144,8 @@ static void makeBooking(HotelManager& hotel) {
     std::cout << "\nRoom " << room->getNumber() << " (" << room->getType() << "): "
               << room->getDescription() << "\n";
 
-    std::unique_ptr<Reservation> reservation =
-        std::make_unique<BasicReservation>(*room, checkIn, checkOut);
-    std::cout << "\nRoom only: " << reservation->getDescription()
-              << " = " << money(reservation->getCost()) << " EGP\n"
+    std::cout << "\nRoom only: " << makeReservation(*room, checkIn, checkOut, {})->getDescription()
+              << " = " << money(room->getPricePerNight() * nightsBetween(checkIn, checkOut)) << " EGP\n"
               << "Extra services (you can choose more than one):\n"
               << "  1) Breakfast       (" << money(BreakfastDecorator::PRICE_PER_NIGHT) << " EGP / night)\n"
               << "  2) Spa access      (" << money(SpaDecorator::PRICE) << " EGP)\n"
@@ -136,25 +154,17 @@ static void makeBooking(HotelManager& hotel) {
               << "  0) No extras\n";
     std::vector<int> services =
         readChoices("Enter the numbers separated by spaces (e.g. 1 3 4): ", 1, 4);
-    for (int s : services) {
-        switch (s) {
-            case 1: reservation = std::make_unique<BreakfastDecorator>(std::move(reservation)); break;
-            case 2: reservation = std::make_unique<SpaDecorator>(std::move(reservation)); break;
-            case 3: reservation = std::make_unique<AirportPickupDecorator>(std::move(reservation)); break;
-            case 4: reservation = std::make_unique<LateCheckoutDecorator>(std::move(reservation)); break;
-        }
-    }
+    std::unique_ptr<Reservation> reservation = makeReservation(*room, checkIn, checkOut, services);
     std::cout << "Selected : " << reservation->getDescription()
               << " = " << money(reservation->getCost()) << " EGP\n";
 
     std::shared_ptr<PricingStrategy> pricing;
-    if (readInt("\nIs the guest a loyalty member? (1 = yes, 15% discount / 0 = no): ", 0, 1) == 1)
-        pricing = std::make_shared<LoyaltyMemberPricing>();
-    else
-        pricing = std::make_shared<RegularPricing>();
+    if (!history.empty()) pricing = std::make_shared<LoyaltyMemberPricing>();
+    else                  pricing = std::make_shared<RegularPricing>();
 
     std::cout << "\n----------------------------------------\n"
               << "Guest     : " << guest << "\n"
+              << "Mobile    : " << phone << "\n"
               << "Check-in  : " << checkIn.toString() << "\n"
               << "Check-out : " << checkOut.toString() << "\n"
               << "Details   : " << reservation->getDescription() << "\n"
@@ -176,7 +186,7 @@ static void makeBooking(HotelManager& hotel) {
         case 3: payment = std::make_unique<MobileWalletPayment>(); break;
     }
 
-    Booking* booking = hotel.createBooking(guest, *room, checkIn, checkOut, std::move(reservation), pricing);
+    Booking* booking = hotel.createBooking(guest, phone, *room, checkIn, checkOut, services, pricing);
     std::cout << "\nBooking #" << booking->getId() << " created.\n";
     hotel.confirmBooking(booking->getId(), *payment);
 }
@@ -207,10 +217,12 @@ int main() {
     HotelManager& hotel = HotelManager::getInstance();
 
     hotel.addDefaultRooms();
+    int saved = hotel.useStorage("bookings.csv");
 
     std::cout << "========================================\n"
               << "      Welcome to the Nile View Hotel\n"
               << "      Today is " << Date::today().toString() << "\n"
+              << "      Saved bookings loaded: " << saved << "\n"
               << "========================================\n";
 
     while (true) {
@@ -223,8 +235,9 @@ int main() {
                   << "  6) Check in\n"
                   << "  7) Check out\n"
                   << "  8) Cancel booking\n"
+                  << "  9) Find bookings by name or mobile\n"
                   << "  0) Exit\n";
-        switch (readInt("Choice: ", 0, 8)) {
+        switch (readInt("Choice: ", 0, 9)) {
             case 1: hotel.listRooms();           break;
             case 2: checkAvailability(hotel);    break;
             case 3: makeBooking(hotel);          break;
@@ -233,6 +246,7 @@ int main() {
             case 6: changeStatus(hotel, 1);      break;
             case 7: changeStatus(hotel, 2);      break;
             case 8: changeStatus(hotel, 3);      break;
+            case 9: findBookings(hotel);         break;
             case 0: std::cout << "Goodbye!\n";   return 0;
         }
     }

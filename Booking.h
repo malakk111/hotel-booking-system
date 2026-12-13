@@ -3,6 +3,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <vector>
 #include "Date.h"
 #include "Money.h"
 #include "Observer.h"
@@ -12,14 +13,17 @@
 
 class Booking : public Subject {
 public:
-    Booking(int id, std::string guest, Room& room, const Date& checkIn, const Date& checkOut,
-            std::unique_ptr<Reservation> reservation,
-            std::shared_ptr<PricingStrategy> pricing)
-        : id_(id), guest_(std::move(guest)), room_(room), checkIn_(checkIn), checkOut_(checkOut),
-          reservation_(std::move(reservation)), pricing_(std::move(pricing)) {}
+    Booking(int id, std::string guest, std::string phone, Room& room, const Date& checkIn, const Date& checkOut,
+            std::vector<int> services, std::shared_ptr<PricingStrategy> pricing)
+        : id_(id), guest_(std::move(guest)), phone_(std::move(phone)), room_(room),
+          checkIn_(checkIn), checkOut_(checkOut), services_(std::move(services)),
+          reservation_(makeReservation(room, checkIn, checkOut, services_)), pricing_(std::move(pricing)) {}
 
     int                getId()       const { return id_; }
     const std::string& getGuest()    const { return guest_; }
+    const std::string& getPhone()    const { return phone_; }
+    const std::vector<int>& getServices() const { return services_; }
+    bool isLoyaltyMember() const { return dynamic_cast<const LoyaltyMemberPricing*>(pricing_.get()) != nullptr; }
     Room&              getRoom()     const { return room_; }
     const Date&        getCheckIn()  const { return checkIn_; }
     const Date&        getCheckOut() const { return checkOut_; }
@@ -40,6 +44,8 @@ public:
         return checkIn < checkOut_ && checkIn_ < checkOut;
     }
 
+    void restoreStatus(BookingStatus status) { status_ = status; }
+
     void setStatus(BookingStatus newStatus) {
         BookingStatus old = status_;
         status_ = newStatus;
@@ -50,6 +56,7 @@ public:
         std::ostringstream out;
         out << "Booking #" << id_ << "\n"
             << "Guest     : " << guest_ << "\n"
+            << "Mobile    : " << phone_ << "\n"
             << "Check-in  : " << checkIn_.toString() << "\n"
             << "Check-out : " << checkOut_.toString() << "\n"
             << "Details   : " << reservation_->getDescription() << "\n"
@@ -69,9 +76,11 @@ public:
 private:
     int id_;
     std::string guest_;
+    std::string phone_;
     Room& room_;
     Date checkIn_;
     Date checkOut_;
+    std::vector<int> services_;
     std::unique_ptr<Reservation> reservation_;
     std::shared_ptr<PricingStrategy> pricing_;
     BookingStatus status_ = BookingStatus::Pending;

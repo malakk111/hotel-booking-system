@@ -58,9 +58,9 @@ enum Page { PAGE_DASHBOARD, PAGE_BOOK, PAGE_BOOKINGS, PAGE_ROOMS, PAGE_COUNT };
 
 enum {
     IDC_NAV = 100,
-    IDC_NAME = 200, IDC_LOYALTY, IDC_CHECKIN, IDC_CHECKOUT, IDC_ROOM,
+    IDC_NAME = 200, IDC_PHONE, IDC_LOYALTY, IDC_CHECKIN, IDC_CHECKOUT, IDC_ROOM,
     IDC_EXTRA1, IDC_EXTRA2, IDC_EXTRA3, IDC_EXTRA4, IDC_PAYMENT, IDC_BOOK,
-    IDC_BOOKINGS = 300, IDC_BTN_CHECKIN, IDC_BTN_CHECKOUT, IDC_BTN_CANCEL, IDC_BTN_DETAILS,
+    IDC_BOOKINGS = 300, IDC_SEARCH, IDC_BTN_CHECKIN, IDC_BTN_CHECKOUT, IDC_BTN_CANCEL, IDC_BTN_DETAILS,
     IDC_ROOMS = 400, IDC_BTN_BOOK_ROOM,
     IDC_UPCOMING = 500, IDC_TODAY, IDC_LOG
 };
@@ -82,13 +82,15 @@ struct Fonts { HFONT normal, bold, caption, title, big, nav, brand, total; };
 static Fonts f{};
 
 struct BookPage {
-    HWND name, loyalty, checkIn, checkOut, stay, room, extras[4], payment;
+    HWND name, phone, customer, loyalty, checkIn, checkOut, stay, room, extras[4], payment;
     HWND roomTitle, roomDesc, roomInfo, roomStatus;
     HWND sumRoomL, sumRoomR, sumExtrasL, sumExtrasR, sumDiscL, sumDiscR, sumTotalR, note, book;
 };
 static BookPage bp{};
 
-static HWND g_bookings, g_selTitle, g_selInfo, g_btnCheckIn, g_btnCheckOut, g_btnCancel, g_btnDetails;
+static bool g_autoLoyalty = false;
+static int  g_savedBookings = 0;
+static HWND g_bookings, g_search, g_selTitle, g_selInfo, g_btnCheckIn, g_btnCheckOut, g_btnCancel, g_btnDetails;
 static HWND g_rooms, g_roomTitle, g_roomDesc, g_roomInfo, g_roomNext, g_btnBookRoom;
 static HWND g_upcoming, g_today, g_log;
 
@@ -309,13 +311,47 @@ static void selectRoomInCombo(int number) {
             SendMessageW(bp.room, CB_SETCURSEL, i, 0);
 }
 
+static std::vector<int> selectedServices() {
+    std::vector<int> services;
+    for (int i = 0; i < 4; ++i)
+        if (isChecked(bp.extras[i])) services.push_back(i + 1);
+    return services;
+}
+
 static std::unique_ptr<Reservation> buildReservation(const Room& room, const Date& in, const Date& out) {
-    std::unique_ptr<Reservation> r = std::make_unique<BasicReservation>(room, in, out);
-    if (isChecked(bp.extras[0])) r = std::make_unique<BreakfastDecorator>(std::move(r));
-    if (isChecked(bp.extras[1])) r = std::make_unique<SpaDecorator>(std::move(r));
-    if (isChecked(bp.extras[2])) r = std::make_unique<AirportPickupDecorator>(std::move(r));
-    if (isChecked(bp.extras[3])) r = std::make_unique<LateCheckoutDecorator>(std::move(r));
-    return r;
+    return makeReservation(room, in, out, selectedServices());
+}
+
+static std::string enteredPhone() { return HotelManager::normalizePhone(narrow(getText(bp.phone))); }
+
+static void updateCustomerInfo() {
+    HotelManager& hotel = HotelManager::getInstance();
+    std::string phone = enteredPhone();
+    bool returning = false;
+    if (trim(getText(bp.phone)).empty()) {
+        setText(bp.customer, L"", Color::Muted);
+    } else if (!HotelManager::isValidPhone(phone)) {
+        setText(bp.customer, L"Enter an 11-digit mobile number, for example 01012345678.", Color::Red);
+    } else {
+        std::vector<const Booking*> history = hotel.bookingsForPhone(phone);
+        returning = !history.empty();
+        if (returning) {
+            std::wstring name = widen(history.back()->getGuest());
+            setText(bp.customer, L"Returning customer (" + name + L", " + std::to_wstring(history.size()) +
+                                 (history.size() == 1 ? L" booking" : L" bookings") + L"): 15% loyalty discount",
+                    Color::Green);
+            if (trim(getText(bp.name)).empty()) SetWindowTextW(bp.name, name.c_str());
+        } else {
+            setText(bp.customer, L"New customer: no previous bookings with this number.", Color::Muted);
+        }
+    }
+    if (returning && !isChecked(bp.loyalty)) {
+        SendMessageW(bp.loyalty, BM_SETCHECK, BST_CHECKED, 0);
+        g_autoLoyalty = true;
+    } else if (!returning && g_autoLoyalty) {
+        SendMessageW(bp.loyalty, BM_SETCHECK, BST_UNCHECKED, 0);
+        g_autoLoyalty = false;
+    }
 }
 
 static std::shared_ptr<PricingStrategy> selectedPricing() {
@@ -431,7 +467,7 @@ static void updateSelectionBar() {
         setText(g_selTitle, L"No booking selected");
         setText(g_selInfo, L"Click a booking in the table above to check it in, check it out or cancel it.", Color::Muted);
     } else {
-        setText(g_selTitle, L"Booking #" + std::to_wstring(id) + DOT + widen(b->getGuest()));
+        setText(g_selTitle, L"Booking #" + std::to_wstring(id) + DOT + widen(b->getGuest()) + DOT + widen(b->getPhone()));
         setText(g_selInfo, L"Room " + std::to_wstring(b->getRoom().getNumber()) + DOT + W(b->getCheckIn()) + ARROW +
                            W(b->getCheckOut()) + DOT + egp(b->getTotal()) + DOT + widen(toString(b->getStatus())),
                 statusColor(widen(toString(b->getStatus()))));
@@ -444,10 +480,15 @@ static void updateSelectionBar() {
 }
 
 static void refreshBookingsList(int selectId = -1) {
+    HotelManager& hotel = HotelManager::getInstance();
     if (selectId < 0) selectId = selectedKey(g_bookings);
     SendMessageW(g_bookings, LVM_DELETEALLITEMS, 0, 0);
-    for (const auto& b : HotelManager::getInstance().getBookings())
-        addRow(g_bookings, {L"#" + std::to_wstring(b->getId()), widen(b->getGuest()),
+    std::string query = narrow(trim(getText(g_search)));
+    std::vector<const Booking*> list;
+    if (query.empty()) { for (const auto& b : hotel.getBookings()) list.push_back(b.get()); }
+    else list = hotel.search(query);
+    for (const Booking* b : list)
+        addRow(g_bookings, {L"#" + std::to_wstring(b->getId()), widen(b->getGuest()), widen(b->getPhone()),
                             std::to_wstring(b->getRoom().getNumber()), W(b->getCheckIn()), W(b->getCheckOut()),
                             std::to_wstring(b->getNights()), widen(b->getPricingName()),
                             widen(money(b->getTotal())), widen(toString(b->getStatus()))}, b->getId());
@@ -557,6 +598,13 @@ static void onBook() {
         SetFocus(bp.name);
         return;
     }
+    std::string phone = enteredPhone();
+    if (!HotelManager::isValidPhone(phone)) {
+        message(L"Please enter the guest's 11-digit mobile number, for example 01012345678.",
+                L"Missing information", MB_ICONWARNING);
+        SetFocus(bp.phone);
+        return;
+    }
     Date in  = pickerDate(bp.checkIn);
     Date out = pickerDate(bp.checkOut);
     std::wstring dateError = checkDates(in, out);
@@ -578,7 +626,7 @@ static void onBook() {
     std::unique_ptr<PaymentStrategy> payment     = selectedPayment();
 
     std::wstring confirm =
-        L"Guest:  " + name + L"\nStay:  " + W(in) + ARROW + W(out) +
+        L"Guest:  " + name + L"\nMobile:  " + widen(phone) + L"\nStay:  " + W(in) + ARROW + W(out) +
         L"\n\n" + widen(reservation->getDescription()) +
         L"\n\nSubtotal:  " + egp(reservation->getCost()) +
         L"\nCustomer:  " + widen(pricing->getName()) +
@@ -587,14 +635,17 @@ static void onBook() {
         L"\n\nConfirm and pay?";
     if (MessageBoxW(g_hwnd, confirm.c_str(), L"Confirm booking", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
 
-    Booking* booking = hotel.createBooking(narrow(name), *room, in, out, std::move(reservation), pricing);
+    Booking* booking = hotel.createBooking(narrow(name), phone, *room, in, out, selectedServices(), pricing);
     if (!booking) { message(L"The booking could not be created.", L"Error", MB_ICONERROR); return; }
     int id = booking->getId();
     hotel.confirmBooking(id, *payment);
     flushLog("--- New booking #" + std::to_string(id) + " ---\n");
 
     SetWindowTextW(bp.name, L"");
+    SetWindowTextW(bp.phone, L"");
     SendMessageW(bp.loyalty, BM_SETCHECK, BST_UNCHECKED, 0);
+    g_autoLoyalty = false;
+    updateCustomerInfo();
     for (HWND box : bp.extras) SendMessageW(box, BM_SETCHECK, BST_UNCHECKED, 0);
     refreshAll(id);
     message(L"Booking #" + std::to_wstring(id) + L" is confirmed.\nTotal paid: " + egp(booking->getTotal()),
@@ -674,19 +725,24 @@ static void buildBookPage() {
     card(P, LEFT, TOP, 480, CLIENT_H - TOP - 20, L"Guest and stay");
     label(P, L"Guest name", x, TOP + 46, w, 20, f.caption, Color::Muted);
     bp.name = add(P, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, x, TOP + 68, w, 30, IDC_NAME, nullptr, WS_EX_CLIENTEDGE);
+    label(P, L"Mobile number", x, TOP + 106, w, 20, f.caption, Color::Muted);
+    bp.phone = add(P, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, x, TOP + 128, w, 30, IDC_PHONE, nullptr, WS_EX_CLIENTEDGE);
+    SendMessageW(bp.phone, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"01xxxxxxxxx"));
+    SendMessageW(bp.phone, EM_SETLIMITTEXT, 16, 0);
+    bp.customer = label(P, L"", x, TOP + 164, w, 20, f.caption, Color::Muted);
     bp.loyalty = add(P, L"BUTTON", L"Loyalty member  (15% discount)", WS_TABSTOP | BS_AUTOCHECKBOX,
-                     x, TOP + 106, w, 24, IDC_LOYALTY);
+                     x, TOP + 190, w, 24, IDC_LOYALTY);
 
-    label(P, L"Check-in", x, TOP + 144, 210, 20, f.caption, Color::Muted);
-    label(P, L"Check-out", x + 230, TOP + 144, 210, 20, f.caption, Color::Muted);
-    bp.checkIn  = add(P, DATETIMEPICK_CLASSW, L"", WS_TABSTOP | DTS_SHORTDATEFORMAT, x, TOP + 166, 210, 30, IDC_CHECKIN);
-    bp.checkOut = add(P, DATETIMEPICK_CLASSW, L"", WS_TABSTOP | DTS_SHORTDATEFORMAT, x + 230, TOP + 166, 210, 30, IDC_CHECKOUT);
-    bp.stay = label(P, L"", x, TOP + 202, w, 22, f.caption, Color::Muted);
+    label(P, L"Check-in", x, TOP + 228, 210, 20, f.caption, Color::Muted);
+    label(P, L"Check-out", x + 230, TOP + 228, 210, 20, f.caption, Color::Muted);
+    bp.checkIn  = add(P, DATETIMEPICK_CLASSW, L"", WS_TABSTOP | DTS_SHORTDATEFORMAT, x, TOP + 250, 210, 30, IDC_CHECKIN);
+    bp.checkOut = add(P, DATETIMEPICK_CLASSW, L"", WS_TABSTOP | DTS_SHORTDATEFORMAT, x + 230, TOP + 250, 210, 30, IDC_CHECKOUT);
+    bp.stay = label(P, L"", x, TOP + 286, w, 22, f.caption, Color::Muted);
 
-    label(P, L"Room", x, TOP + 236, w, 20, f.caption, Color::Muted);
-    bp.room = add(P, WC_COMBOBOXW, L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, x, TOP + 258, w, 300, IDC_ROOM);
+    label(P, L"Room", x, TOP + 318, w, 20, f.caption, Color::Muted);
+    bp.room = add(P, WC_COMBOBOXW, L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, x, TOP + 340, w, 300, IDC_ROOM);
 
-    label(P, L"Extra services  (tick as many as you like)", x, TOP + 302, w, 20, f.caption, Color::Muted);
+    label(P, L"Extra services  (tick as many as you like)", x, TOP + 384, w, 20, f.caption, Color::Muted);
     const std::wstring extras[4] = {
         L"Breakfast   (" + egp(BreakfastDecorator::PRICE_PER_NIGHT) + L" / night)",
         L"Spa access   (" + egp(SpaDecorator::PRICE) + L")",
@@ -694,13 +750,13 @@ static void buildBookPage() {
         L"Late checkout   (" + egp(LateCheckoutDecorator::PRICE) + L")"};
     for (int i = 0; i < 4; ++i)
         bp.extras[i] = add(P, L"BUTTON", extras[i].c_str(), WS_TABSTOP | BS_AUTOCHECKBOX,
-                           x, TOP + 326 + i * 30, w, 26, IDC_EXTRA1 + i);
+                           x, TOP + 408 + i * 30, w, 26, IDC_EXTRA1 + i);
 
-    label(P, L"Payment method", x, TOP + 460, w, 20, f.caption, Color::Muted);
-    bp.payment = add(P, WC_COMBOBOXW, L"", WS_TABSTOP | CBS_DROPDOWNLIST, x, TOP + 482, w, 200, IDC_PAYMENT);
-    label(P, L"Rooms marked \"not available\" are already booked on some of the chosen nights. "
+    label(P, L"Payment method", x, TOP + 540, w, 20, f.caption, Color::Muted);
+    bp.payment = add(P, WC_COMBOBOXW, L"", WS_TABSTOP | CBS_DROPDOWNLIST, x, TOP + 562, w, 200, IDC_PAYMENT);
+    label(P, L"Returning customers are found by their mobile number and get the loyalty discount automatically. "
              L"A room can never be booked twice for the same night.",
-          x, TOP + 540, w, 60, f.caption, Color::Muted);
+          x, TOP + 604, w, 60, f.caption, Color::Muted);
     for (const wchar_t* s : {L"Cash", L"Credit card", L"Mobile wallet"})
         SendMessageW(bp.payment, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
     SendMessageW(bp.payment, CB_SETCURSEL, 0, 0);
@@ -738,10 +794,13 @@ static void buildBookingsPage() {
     const int P = PAGE_BOOKINGS;
     const int h = CLIENT_H - TOP - 20 - 140 - 16;
     card(P, LEFT, TOP, RIGHT - LEFT, h, L"All bookings   (click one to select it)");
+    g_search = add(P, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, RIGHT - 14 - 320, TOP + 8, 320, 28, IDC_SEARCH,
+                   nullptr, WS_EX_CLIENTEDGE);
+    SendMessageW(g_search, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Search by name or mobile number"));
     g_bookings = makeList(P, LEFT + 14, TOP + 44, RIGHT - LEFT - 28, h - 58, IDC_BOOKINGS,
-                          {{L"Booking", 75}, {L"Guest", 160}, {L"Room", 60}, {L"Check-in", 105},
-                           {L"Check-out", 105}, {L"Nights", 60}, {L"Customer", 165}, {L"Total (EGP)", 105},
-                           {L"Status", 100}}, 8);
+                          {{L"Booking", 70}, {L"Guest", 130}, {L"Mobile", 115}, {L"Room", 55}, {L"Check-in", 95},
+                           {L"Check-out", 95}, {L"Nights", 55}, {L"Customer", 135}, {L"Total (EGP)", 95},
+                           {L"Status", 95}}, 9);
 
     const int y = TOP + h + 16;
     card(P, LEFT, y, RIGHT - LEFT, 140, L"Selected booking");
@@ -912,7 +971,8 @@ static void createControls() {
     buildBookPage();
     buildBookingsPage();
     buildRoomsPage();
-    appendLog(L"Welcome! Every time a booking changes, the guest, housekeeping and accounting are notified here.\n\n");
+    appendLog(L"Welcome! Every time a booking changes, the guest, housekeeping and accounting are notified here.\n");
+    appendLog(L"Saved bookings loaded: " + std::to_wstring(g_savedBookings) + L"\n\n");
     refreshAll();
     showPage(PAGE_DASHBOARD);
 }
@@ -961,7 +1021,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             int id = LOWORD(wParam), code = HIWORD(wParam);
             if (id >= IDC_NAV && id < IDC_NAV + PAGE_COUNT) showPage(id - IDC_NAV);
             else if (id == IDC_ROOM && code == CBN_SELCHANGE) updateBookingPreview();
-            else if ((id == IDC_LOYALTY || (id >= IDC_EXTRA1 && id <= IDC_EXTRA4)) && code == BN_CLICKED) updateBookingPreview();
+            else if (id == IDC_PHONE && code == EN_CHANGE) { updateCustomerInfo(); updateBookingPreview(); }
+            else if (id == IDC_SEARCH && code == EN_CHANGE) refreshBookingsList();
+            else if (id == IDC_LOYALTY && code == BN_CLICKED) { g_autoLoyalty = false; updateBookingPreview(); }
+            else if (id >= IDC_EXTRA1 && id <= IDC_EXTRA4 && code == BN_CLICKED) updateBookingPreview();
             else if (id == IDC_BOOK) onBook();
             else if (id == IDC_BTN_CHECKIN || id == IDC_BTN_CHECKOUT || id == IDC_BTN_CANCEL) onChangeStatus(id);
             else if (id == IDC_BTN_DETAILS) onDetails();
@@ -1013,6 +1076,7 @@ int main() {
     g_oldCout = std::cout.rdbuf(g_logBuffer.rdbuf());
 
     HotelManager::getInstance().addDefaultRooms();
+    g_savedBookings = HotelManager::getInstance().useStorage("bookings.csv");
 
     HDC screen = GetDC(nullptr);
     double dpiScale = GetDeviceCaps(screen, LOGPIXELSY) / 96.0;

@@ -23,6 +23,11 @@ Prices are set in one place each: room prices in `Room.h`, extra service prices 
 
 Each room type describes its own features (`getFeatures()` in `SingleRoom`, `DoubleRoom`, `SuiteRoom`), and each room is created with its view, so every room has its own description, for example *"Luxury suite with a king-size bed, separate living room, bathtub, kitchenette and butler service. Nile view."*
 
+## Customers and saved bookings
+Every booking stores the guest's mobile number. When the reception types a number, the system looks it up in the earlier bookings: a returning customer is recognized, the name is filled in, and the 15% loyalty discount (Strategy pattern) is applied automatically. The Bookings page can be searched by name or mobile number.
+
+Bookings are saved to `bookings.csv` after every change and loaded again when the program starts, so returning customers are recognized in later sessions too.
+
 ## Booking dates
 Every booking has a check-in and a check-out date. A room is only booked for the nights between them, so the same room can have several bookings on different dates. When someone tries to book a room on dates that overlap an active booking (Pending, Confirmed or Checked in), the system refuses and shows which dates the room is already booked for. Two stays overlap when `newCheckIn < existingCheckOut` and `existingCheckIn < newCheckOut`, so a guest can check in on the same day the previous guest checks out. Check-in cannot be in the past and a stay is 1 to 30 nights.
 
@@ -37,7 +42,7 @@ Every booking has a check-in and a check-out date. A room is only booked for the
 | `Strategies.h` | Pricing strategies + payment strategies | Strategy |
 | `Observer.h` | Booking status, observer interface, subject, 3 departments | Observer |
 | `Booking.h` | Booking (subject, holds decorated reservation + pricing strategy) | Observer / Decorator / Strategy |
-| `HotelManager.h` | Central manager of rooms and bookings | Singleton |
+| `HotelManager.h` | Central manager of rooms and bookings, customer lookup, saving and loading | Singleton |
 | `main.cpp` | Console menu | — |
 | `gui_main.cpp` | Windows GUI (Win32 API) | — |
 

@@ -1,6 +1,7 @@
 #pragma once
 #include <memory>
 #include <string>
+#include <vector>
 #include "Date.h"
 #include "Room.h"
 
@@ -78,3 +79,18 @@ public:
     std::string getDescription() const override { return inner_->getDescription() + " + Late checkout"; }
     double getCost() const override { return inner_->getCost() + PRICE; }
 };
+
+// Services: 1 breakfast, 2 spa, 3 airport pickup, 4 late checkout
+inline std::unique_ptr<Reservation> makeReservation(const Room& room, const Date& checkIn, const Date& checkOut,
+                                                    const std::vector<int>& services) {
+    std::unique_ptr<Reservation> r = std::make_unique<BasicReservation>(room, checkIn, checkOut);
+    for (int s : services) {
+        switch (s) {
+            case 1: r = std::make_unique<BreakfastDecorator>(std::move(r)); break;
+            case 2: r = std::make_unique<SpaDecorator>(std::move(r)); break;
+            case 3: r = std::make_unique<AirportPickupDecorator>(std::move(r)); break;
+            case 4: r = std::make_unique<LateCheckoutDecorator>(std::move(r)); break;
+        }
+    }
+    return r;
+}

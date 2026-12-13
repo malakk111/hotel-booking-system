@@ -1,8 +1,12 @@
 #pragma once
+#include <algorithm>
+#include <cctype>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <map>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 #include "Booking.h"
@@ -142,16 +146,56 @@ public:
         }
     }
 
-    Booking* createBooking(const std::string& guest, Room& room, const Date& checkIn, const Date& checkOut,
-                           std::unique_ptr<Reservation> reservation,
+    Booking* createBooking(const std::string& guest, const std::string& phone, Room& room,
+                           const Date& checkIn, const Date& checkOut, const std::vector<int>& services,
                            std::shared_ptr<PricingStrategy> pricing) {
         if (nightsBetween(checkIn, checkOut) < 1) return nullptr;
         if (findConflict(room.getNumber(), checkIn, checkOut)) return nullptr;
-        auto booking = std::make_unique<Booking>(nextId_++, guest, room, checkIn, checkOut,
-                                                 std::move(reservation), std::move(pricing));
+        auto booking = std::make_unique<Booking>(nextId_++, guest, phone, room, checkIn, checkOut,
+                                                 services, std::move(pricing));
         for (const auto& o : observers_) booking->attach(o);
         bookings_.push_back(std::move(booking));
+        save();
         return bookings_.back().get();
+    }
+
+    static std::string normalizePhone(const std::string& text) {
+        std::string digits;
+        for (char c : text)
+            if (std::isdigit(static_cast<unsigned char>(c))) digits += c;
+        if (digits.size() == 12 && digits.compare(0, 2, "20") == 0) digits = digits.substr(1);
+        return digits;
+    }
+
+    static bool isValidPhone(const std::string& phone) {
+        return phone.size() == 11 && phone[0] == '0' && phone[1] == '1' &&
+               std::string("0125").find(phone[2]) != std::string::npos;
+    }
+
+    // Earlier bookings of this mobile number (cancelled ones do not count)
+    std::vector<const Booking*> bookingsForPhone(const std::string& phone) const {
+        std::vector<const Booking*> result;
+        for (const auto& b : bookings_)
+            if (b->getPhone() == phone && b->getStatus() != BookingStatus::Cancelled) result.push_back(b.get());
+        return result;
+    }
+
+    bool isReturningCustomer(const std::string& phone) const { return !bookingsForPhone(phone).empty(); }
+
+    std::vector<const Booking*> search(const std::string& query) const {
+        std::string text = lower(query), digits = normalizePhone(query);
+        std::vector<const Booking*> result;
+        for (const auto& b : bookings_) {
+            bool byPhone = !digits.empty() && b->getPhone().find(digits) != std::string::npos;
+            bool byName  = !text.empty() && lower(b->getGuest()).find(text) != std::string::npos;
+            if (byPhone || byName) result.push_back(b.get());
+        }
+        return result;
+    }
+
+    int useStorage(const std::string& path) {
+        storagePath_ = path;
+        return load();
     }
 
     Booking* findBooking(int id) const {
@@ -168,6 +212,7 @@ public:
         std::cout << "Paying with " << payment.getName() << "...\n";
         payment.pay(b->getTotal());
         b->setStatus(BookingStatus::Confirmed);
+        save();
         return true;
     }
 
@@ -175,6 +220,7 @@ public:
         Booking* b = findBooking(id);
         if (!b || b->getStatus() != BookingStatus::Confirmed) return false;
         b->setStatus(BookingStatus::CheckedIn);
+        save();
         return true;
     }
 
@@ -182,6 +228,7 @@ public:
         Booking* b = findBooking(id);
         if (!b || b->getStatus() != BookingStatus::CheckedIn) return false;
         b->setStatus(BookingStatus::CheckedOut);
+        save();
         return true;
     }
 
@@ -191,17 +238,25 @@ public:
         BookingStatus s = b->getStatus();
         if (s != BookingStatus::Pending && s != BookingStatus::Confirmed) return false;
         b->setStatus(BookingStatus::Cancelled);
+        save();
         return true;
     }
 
     void listBookings() const {
-        if (bookings_.empty()) { std::cout << "\nNo bookings yet.\n"; return; }
+        std::vector<const Booking*> all;
+        for (const auto& b : bookings_) all.push_back(b.get());
+        printBookings(all);
+    }
+
+    void printBookings(const std::vector<const Booking*>& list) const {
+        if (list.empty()) { std::cout << "\nNo bookings found.\n"; return; }
         std::cout << "\n" << std::left << std::setw(5) << "ID" << std::setw(16) << "Guest"
-                  << std::setw(7) << "Room" << std::setw(13) << "Check-in" << std::setw(13) << "Check-out"
-                  << std::setw(13) << "Total (EGP)" << "Status\n"
-                  << "--------------------------------------------------------------------------\n";
-        for (const auto& b : bookings_) {
+                  << std::setw(14) << "Mobile" << std::setw(7) << "Room" << std::setw(13) << "Check-in"
+                  << std::setw(13) << "Check-out" << std::setw(13) << "Total (EGP)" << "Status\n"
+                  << "----------------------------------------------------------------------------------------\n";
+        for (const Booking* b : list) {
             std::cout << std::left << std::setw(5) << b->getId() << std::setw(16) << b->getGuest()
+                      << std::setw(14) << b->getPhone()
                       << std::setw(7) << b->getRoom().getNumber()
                       << std::setw(13) << b->getCheckIn().toString()
                       << std::setw(13) << b->getCheckOut().toString()
@@ -225,5 +280,63 @@ private:
     std::vector<std::unique_ptr<Room>>                  rooms_;
     std::vector<std::unique_ptr<Booking>>               bookings_;
     std::vector<std::shared_ptr<BookingObserver>>       observers_;
+    std::string storagePath_;
     int nextId_ = 1;
+
+    static std::string lower(std::string text) {
+        for (char& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return text;
+    }
+
+    // One booking per line: id|guest|mobile|room|check-in|check-out|services|loyalty|status
+    void save() const {
+        if (storagePath_.empty()) return;
+        std::ofstream out(storagePath_);
+        for (const auto& b : bookings_) {
+            std::string guest = b->getGuest();
+            std::replace(guest.begin(), guest.end(), '|', ' ');
+            std::string services;
+            for (int s : b->getServices()) services += (services.empty() ? "" : " ") + std::to_string(s);
+            out << b->getId() << '|' << guest << '|' << b->getPhone() << '|' << b->getRoom().getNumber() << '|'
+                << b->getCheckIn().toString() << '|' << b->getCheckOut().toString() << '|' << services << '|'
+                << (b->isLoyaltyMember() ? 1 : 0) << '|' << static_cast<int>(b->getStatus()) << '\n';
+        }
+    }
+
+    int load() {
+        std::ifstream in(storagePath_);
+        if (!in) return 0;
+        int count = 0;
+        std::string line;
+        while (std::getline(in, line)) {
+            std::vector<std::string> f;
+            std::stringstream parts(line);
+            std::string field;
+            while (std::getline(parts, field, '|')) f.push_back(field);
+            if (f.size() == 8) f.push_back("");
+            if (f.size() != 9) continue;
+            try {
+                int id = std::stoi(f[0]), status = std::stoi(f[8]);
+                Room* room = findRoom(std::stoi(f[3]));
+                Date checkIn, checkOut;
+                if (!room || !Date::parse(f[4], checkIn) || !Date::parse(f[5], checkOut) || status < 0 || status > 4)
+                    continue;
+                std::vector<int> services;
+                std::stringstream codes(f[6]);
+                for (int code; codes >> code;) services.push_back(code);
+                std::shared_ptr<PricingStrategy> pricing;
+                if (f[7] == "1") pricing = std::make_shared<LoyaltyMemberPricing>();
+                else             pricing = std::make_shared<RegularPricing>();
+                auto booking = std::make_unique<Booking>(id, f[1], f[2], *room, checkIn, checkOut, services, pricing);
+                for (const auto& o : observers_) booking->attach(o);
+                booking->restoreStatus(static_cast<BookingStatus>(status));
+                bookings_.push_back(std::move(booking));
+                nextId_ = std::max(nextId_, id + 1);
+                ++count;
+            } catch (...) {
+                continue;
+            }
+        }
+        return count;
+    }
 };
